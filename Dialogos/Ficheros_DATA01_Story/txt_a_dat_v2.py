@@ -1,100 +1,94 @@
 #!/usr/bin/env python3
 """
-txt_a_dat_v2.py - Inserta el TXT traducido en 01_Story.dat (sobrescribiendo en el sitio).
+txt_a_dat_v2.py - Inserta el TXT traducido en 01_Story.dat (o en otro guion con --dat/--txt).
 
-Uso:
-  python txt_a_dat_v2.py --modo half              # ASCII normal (1 byte/letra, letras pequeñas)
-  python txt_a_dat_v2.py --modo full              # ancho completo (como ahora, letras grandes)
-  python txt_a_dat_v2.py --modo half --prueba 5   # solo parchea las 5 primeras líneas (test rápido)
-  python txt_a_dat_v2.py --solo-informe           # no escribe nada, solo cuenta desbordes
+Para los 12 capítulos a la vez, y para empaquetar DATANN.DAT, usa Dialogos/guion.py.
+La lógica está en kamigami.story_traducir, compartida con guion.py.
 
-Cambios respecto a tu script:
-  * Modo half/full seleccionable.
-  * Informe de líneas que NO caben (en vez de truncarlas en silencio).
-  * Las líneas que no caben se dejan con el texto ORIGINAL japonés, no cortadas a la mitad
-    (cortar a mitad puede partir un carácter de 2 bytes y romper el script).
-  * Reconoce tus acentos escritos como  i'  a'  e'  o'  u'  n'  y los pasa a letras simples.
+Dos modos:
+  --modo sitio        Escribe cada línea en el hueco de la original. Si no cabe, se queda en
+                      japonés (cortarla podría partir un carácter de 2 bytes).
+  --modo reconstruir  Reconstruye el fichero entero: cada línea ocupa lo que mide, así que
+                      caben TODAS. Recalcula el campo "tamaño del anterior" de cada registro y
+                      la tabla de etiquetas del principio (ver Dialogos/README.md).
+                      Además reparte el texto de cada caja en líneas de como mucho 368 px
+                      (--ancho), midiendo cada letra con la fuente nueva (--start): crea o quita
+                      líneas 0xcc según haga falta. --sin-ajustar lo desactiva.
+
+Uso (desde cualquier carpeta; por defecto lee Dialogos/Guion/01_Story_esp.txt y 01_Story.dat de esta carpeta):
+  python txt_a_dat_v2.py --modo reconstruir
+  python txt_a_dat_v2.py --modo reconstruir --solo-informe   # no escribe nada, solo avisa
+  python txt_a_dat_v2.py --prueba 20                     # solo las 20 primeras líneas traducidas
+
+Caracteres españoles:
+  * Lee Start/tabla_caracteres.json (la genera Start/anadir_caracteres.py) y escribe
+    á é í ó ú ñ ¿ ¡ ... con los códigos nuevos de la fuente. El espacio usa el espacio estrecho.
+    Hace falta el START.DAT y el EBOOT.BIN parcheados (ver README.md de la raíz).
+  * Sin esa tabla (--sin-tabla) se comporta como antes: quita tildes, ñ -> n, etc.
+  * Tus marcas manuales  a' e' i' o' u' n'  se convierten en á é í ó ú ñ.
+  * ㌻ al principio de una línea es la sangría de las líneas que siguen un 「diálogo」: se respeta.
+
+Todo se escribe en códigos de 2 bytes: el motor lee el texto de 2 en 2 bytes, así que el ASCII
+de 1 byte (el antiguo modo "half") no se ve en el juego.
+
+Cambios respecto a la versión anterior:
+  * El hueco que sobra se rellena con 0x00 EN EL FICHERO. Antes se rellenaba con 0xFF, que el
+    juego toma como el inicio del siguiente registro: salía basura (諱 !」) y se perdían líneas.
+  * Lee el guion registro a registro (kamigami.story_leer) y añade el modo reconstruir.
 """
-import re, sys, argparse
+import argparse
+import os
+import sys
 
-ACENTOS = {'á':'a','é':'e','í':'i','ó':'o','ú':'u','Á':'A','É':'E','Í':'I','Ó':'O','Ú':'U',
-           'ñ':'n','Ñ':'N','ü':'u','Ü':'U','¿':'','¡':''}
+RAIZ = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(RAIZ, '..', '..'))
+from kamigami import (ANCHO_CAJA, Fuente, medidor, nispack_leer, story_leer,  # noqa: E402
+                      story_traducir, story_txt_leer, tabla_caracteres_leer)
 
-def limpiar(t):
-    for k, v in ACENTOS.items():
-        t = t.replace(k, v)
-    # tus marcas manuales: vocal/n + apóstrofo (i' a' e' o' u' n')
-    t = re.sub(r"([aeiouAEIOUnN])'", r"\1", t)
-    return t
+TABLA = os.path.join(RAIZ, '..', '..', 'Start', 'tabla_caracteres.json')
+START = os.path.join(RAIZ, '..', '..', 'salida', 'START.DAT')
+TXT = os.path.join(RAIZ, '..', 'Guion', '01_Story_esp.txt')
 
-def a_ancho_completo(t):
-    out = []
-    for c in t:
-        o = ord(c)
-        if c == ' ':            out.append('\u3000')
-        elif 0x21 <= o <= 0x7E: out.append(chr(o + 0xFEE0))
-        else:                   out.append(c)
-    return ''.join(out)
-
-def codificar(texto, modo):
-    texto = limpiar(texto)
-    if modo == 'full':
-        texto = a_ancho_completo(texto)
-    return texto.encode('shift_jis', errors='replace')
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--modo', choices=['half', 'full'], default='half')
-    ap.add_argument('--dat', default='01_Story.dat')
-    ap.add_argument('--txt', default='01_Story_esp.txt')
-    ap.add_argument('--out', default='01_Story_new.dat')
-    ap.add_argument('--prueba', type=int, default=0, help='parchear solo las N primeras líneas')
+    ap.add_argument('--modo', choices=['sitio', 'reconstruir'], default='sitio')
+    ap.add_argument('--dat', default=os.path.join(RAIZ, '01_Story.dat'), help='01_Story.dat ORIGINAL')
+    ap.add_argument('--txt', default=TXT)
+    ap.add_argument('--out', default=os.path.join(RAIZ, '01_Story_new.dat'))
+    ap.add_argument('--tabla', default=TABLA, help='tabla de caracteres nuevos (Start/tabla_caracteres.json)')
+    ap.add_argument('--sin-tabla', action='store_true', help='fuente original: quita tildes y ñ')
+    ap.add_argument('--prueba', type=int, default=0, help='solo las N primeras líneas traducidas')
+    ap.add_argument('--start', default=START,
+                    help='START.DAT con la fuente nueva (para medir las letras al ajustar líneas)')
+    ap.add_argument('--ancho', type=int, default=ANCHO_CAJA, help='px máximos por línea al ajustar')
+    ap.add_argument('--sin-ajustar', action='store_true',
+                    help='modo reconstruir: no repartir el texto de cada caja en líneas que quepan')
     ap.add_argument('--solo-informe', action='store_true')
     a = ap.parse_args()
 
-    data = bytearray(open(a.dat, 'rb').read())
-    lines = open(a.txt, encoding='utf-8').read().splitlines()
+    tabla = {}
+    if not a.sin_tabla:
+        if not os.path.exists(a.tabla):
+            sys.exit('No encuentro %s. Genera la fuente con Start/anadir_caracteres.py '
+                     'o usa --sin-tabla.' % a.tabla)
+        tabla = tabla_caracteres_leer(a.tabla)
+    medir = None
+    if a.modo == 'reconstruir' and not a.sin_ajustar:
+        if not os.path.exists(a.start):
+            sys.exit('No encuentro %s (hace falta para medir las letras). Genera la fuente con '
+                     'Start/anadir_caracteres.py, indica otro con --start o usa --sin-ajustar.' % a.start)
+        medir = medidor(Fuente({n: d for n, c3, d in nispack_leer(a.start)}))
 
-    total = cabe = nocabe = sin_traducir = 0
-    peor = []
-    parcheadas = []
-    for ln in lines:
-        m = re.match(r"Offset 0x([0-9A-Fa-f]+): (.*)", ln)
-        if not m:
-            continue
-        off = int(m.group(1), 16)
-        # en el .dat cifrado (XOR 0xFF) el fin de cadena es el primer 0xFF
-        end = data.find(b'\xff', off)
-        if end == -1:
-            continue
-        disponible = end - off          # bytes de texto sin contar el terminador
-        nuevo = codificar(m.group(2), a.modo)
-        actual = bytes(b ^ 0xFF for b in data[off:end])
-        if nuevo == actual:
-            sin_traducir += 1           # la línea sigue igual que el original (japonés)
-            continue
-        total += 1
-        if len(nuevo) <= disponible:
-            cabe += 1
-            if a.solo_informe or (a.prueba and len(parcheadas) >= a.prueba):
-                continue
-            blob = nuevo + b'\x00' * (disponible - len(nuevo))
-            data[off:off + disponible] = bytes(b ^ 0xFF for b in blob)
-            parcheadas.append((hex(off), m.group(2)))
-        else:
-            nocabe += 1
-            peor.append((len(nuevo) - disponible, hex(off), m.group(2)[:50]))
+    datos = open(a.dat, 'rb').read()
+    _, regs = story_leer(datos)
+    nuevo, inf = story_traducir(datos, story_txt_leer(a.txt, regs), tabla, a.modo, medir, a.ancho, a.prueba)
+    inf.imprimir(a.ancho)
+    if a.solo_informe:
+        return
+    open(a.out, 'wb').write(nuevo)
+    print("Escrito: %s (%d bytes, original %d)" % (a.out, len(nuevo), len(datos)))
 
-    print(f"Modo: {a.modo} | sin traducir (japones): {sin_traducir} | traducidas: {total} | caben: {cabe} | NO caben: {nocabe}")
-    for exceso, off, t in sorted(peor, reverse=True)[:10]:
-        print(f"   +{exceso} bytes de mas en {off}: {t}...")
-    if parcheadas:
-        print("Lineas parcheadas (buscalas en el juego):")
-        for off, t in parcheadas[:15]:
-            print("  ", off, t[:60])
-    if not a.solo_informe:
-        open(a.out, 'wb').write(data)
-        print("Escrito:", a.out)
 
 if __name__ == '__main__':
     main()
